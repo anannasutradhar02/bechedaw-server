@@ -63,7 +63,7 @@ async function markListingAsSold(db, listingId, buyerMeta = {}) {
   return { ok: true, listing: doc };
 }
 
-router.post("/stripe/checkout", verifyBetterAuth, async (req, res) => {
+async function createStripeCheckoutSession(req, res) {
   try {
     const stripe = getStripe();
     if (!stripe) return res.status(500).json({ message: "STRIPE_SECRET_KEY is not configured" });
@@ -182,7 +182,10 @@ router.post("/stripe/checkout", verifyBetterAuth, async (req, res) => {
       .status(500)
       .json({ message: err?.raw?.message || err?.message || "Could not start Stripe checkout" });
   }
-});
+}
+
+router.post("/stripe/checkout", verifyBetterAuth, createStripeCheckoutSession);
+router.post("/init", verifyBetterAuth, createStripeCheckoutSession);
 
 router.get("/stripe/verify", verifyBetterAuth, async (req, res) => {
   try {
@@ -198,7 +201,12 @@ router.get("/stripe/verify", verifyBetterAuth, async (req, res) => {
     const paid = session.payment_status === "paid" || order?.paymentStatus === "paid";
 
     if (db && order && session.payment_status === "paid") {
-      const txnId = String(session.payment_intent || session.id || generateTransactionId("STR"));
+      const paymentIntentId =
+        typeof session.payment_intent === "string"
+          ? session.payment_intent
+          : session.payment_intent?.id || null;
+      const txnId = String(paymentIntentId || session.id || generateTransactionId("STR"));
+
       const existingPayment = await db.collection("payments").findOne({
         $or: [{ orderId: String(order._id) }, { transactionId: txnId }],
         status: "paid",
@@ -228,6 +236,7 @@ router.get("/stripe/verify", verifyBetterAuth, async (req, res) => {
               paymentStatus: "paid",
               status: "confirmed",
               transactionId: txnId,
+              paymentIntentId,
               paidAt: new Date(),
               updatedAt: new Date(),
             },
@@ -266,6 +275,76 @@ router.get("/stripe/verify", verifyBetterAuth, async (req, res) => {
   } catch (err) {
     console.error("Stripe verify error:", err);
     return res.status(500).json({ paid: false, message: "Verification failed" });
+  }
+});
+
+router.post("/refund", verifyBetterAuth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    if (!db) return res.status(503).json({ message: "Database unavailable" });
+
+    const { orderId, reason = "Refund requested" } = req.body || {};
+    if (!orderId || !ObjectId.isValid(String(orderId))) {
+      return res.status(400).json({ message: "Valid orderId is required" });
+    }
+
+    const order = await db.collection("orders").findOne({ _id: new ObjectId(String(orderId)) });
+    if (!order) return res.status(404).json({ message: "Order not found" });
+
+    const role = String(req.user?.role || "").toLowerCase();
+    const userId = String(req.user?.id || req.user?._id || "");
+    const isAdmin = role === "admin";
+    const isSeller = String(order.sellerId || "") === userId;
+    const isBuyer = String(order.buyerId || "") === userId;
+    if (!isAdmin && !isSeller && !isBuyer) {
+      return res.status(403).json({ message: "Forbidden" });
+    }
+
+    if (order.status === "refunded" || order.paymentStatus === "refunded") {
+      return res.status(409).json({ message: "Already refunded" });
+    }
+
+    let stripeRefund = null;
+    if (order.paymentStatus === "paid") {
+      const stripe = getStripe();
+      const pi =
+        order.paymentIntentId ||
+        (String(order.transactionId || "").startsWith("pi_")
+          ? String(order.transactionId)
+          : null);
+      if (stripe && pi) {
+        stripeRefund = await stripe.refunds.create({
+          payment_intent: pi,
+          reason: "requested_by_customer",
+          metadata: { orderId: String(order._id) },
+        });
+      }
+    }
+
+    const now = new Date();
+    await db.collection("orders").updateOne(
+      { _id: order._id },
+      {
+        $set: {
+          status: "refunded",
+          paymentStatus: order.paymentStatus === "paid" ? "refunded" : order.paymentStatus,
+          refundId: stripeRefund?.id || `manual_${Date.now()}`,
+          refundReason: String(reason),
+          refundedAt: now,
+          updatedAt: now,
+        },
+      }
+    );
+
+    if (order.listingId) {
+      await db.collection("listings").updateOne(buildIdQuery(order.listingId), {
+        $set: { status: "active", isSold: false, updatedAt: now },
+      });
+    }
+
+    return res.status(200).json({ message: "Refund processed", refund: stripeRefund });
+  } catch (err) {
+    return res.status(500).json({ message: "Refund failed", error: err.message });
   }
 });
 
