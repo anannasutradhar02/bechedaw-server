@@ -18,6 +18,8 @@ import {
 
 const router = express.Router();
 
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 const isProductionCookieEnv = () =>
   process.env.NODE_ENV === "production" ||
   process.env.COOKIE_SAME_SITE === "none";
@@ -71,6 +73,31 @@ const getGoogleCallbackUrl = (req) => {
   const host = req.headers["x-forwarded-host"] || req.get("host");
   return `${proto}://${host}/api/auth/google/callback`;
 };
+
+function signCustomToken(user) {
+  const secret =
+    process.env.AUTH_SECRET ||
+    process.env.BETTER_AUTH_SECRET ||
+    "bechedaw-dev-secret";
+
+  const payload = {
+    sub: String(user._id),
+    email: String(user.email || "").toLowerCase(),
+    name: user.name || "",
+    role: user.role || "user",
+    exp: Date.now() + TOKEN_TTL_MS,
+  };
+
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString(
+    "base64url"
+  );
+  const signatureB64 = crypto
+    .createHmac("sha256", secret)
+    .update(payloadB64)
+    .digest("base64url");
+
+  return `${payloadB64}.${signatureB64}`;
+}
 
 function readCookies(req) {
   const header = req.headers?.cookie || "";
@@ -247,12 +274,10 @@ router.get("/google/callback", async (req, res) => {
     res.clearCookie("bechedaw_oauth_intent", clearOpts);
     res.clearCookie("bechedaw_oauth_state", clearOpts);
 
-    const sessionToken = crypto.randomBytes(32).toString("hex");
-    res.cookie(
-      "bechedaw_session",
-      sessionToken,
-      getCookieOptions(7 * 24 * 60 * 60 * 1000)
-    );
+    const authToken = signCustomToken(user);
+    const cookieOpts = getCookieOptions(TOKEN_TTL_MS);
+    res.cookie("bechedaw_token", authToken, cookieOpts);
+    res.cookie("bechedaw_session", authToken, cookieOpts);
 
     const safeUser = {
       _id: String(user._id),
@@ -265,7 +290,7 @@ router.get("/google/callback", async (req, res) => {
     };
 
     const payload = Buffer.from(
-      JSON.stringify({ token: sessionToken, user: safeUser })
+      JSON.stringify({ token: authToken, user: safeUser })
     ).toString("base64url");
 
     return res.redirect(
