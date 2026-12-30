@@ -22,7 +22,7 @@ export async function findListingById(id) {
 export async function createListing(data) {
   const doc = {
     ...data,
-    status: data.status || "active",
+    status: data.status || "pending",
     createdAt: new Date(),
     updatedAt: new Date(),
   };

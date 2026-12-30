@@ -6,26 +6,52 @@ import {
   updateListingById,
 } from "./model.js";
 
+const ALLOWED_STATUSES = ["pending", "approved", "active", "inactive", "rejected", "sold"];
+
 export async function getListings(req, res) {
   try {
     const filter = {};
+    const includeAll =
+      String(req.query.includeAll || "").toLowerCase() === "true";
+    const includeSold =
+      String(req.query.includeSold || "").toLowerCase() === "true";
 
-    if (req.query.category) {
-      filter.category = req.query.category;
+    if (req.query.category && String(req.query.category).toLowerCase() !== "all") {
+      filter.category = String(req.query.category).trim().toLowerCase();
     }
 
-    if (req.query.status) {
-      filter.status = req.query.status;
-    } else if (req.query.all !== "true") {
-      filter.status = "active";
+    if (!includeAll) {
+      if (req.query.status) {
+        if (Array.isArray(req.query.status)) {
+          const statuses = req.query.status
+            .map((s) => String(s).trim().toLowerCase())
+            .filter((s) => s && s !== "all");
+          if (statuses.length > 0) {
+            filter.status = { $in: statuses };
+          }
+        } else {
+          const normalizedStatus = String(req.query.status).trim().toLowerCase();
+          if (normalizedStatus === "approved" || normalizedStatus === "active") {
+            filter.status = includeSold
+              ? { $in: ["approved", "active", "sold"] }
+              : { $in: ["approved", "active"] };
+          } else if (normalizedStatus !== "all") {
+            filter.status = normalizedStatus;
+          }
+        }
+      } else {
+        filter.status = includeSold
+          ? { $in: ["approved", "active", "sold"] }
+          : { $in: ["approved", "active"] };
+      }
     }
 
     if (req.query.sellerEmail) {
-      filter.sellerEmail = req.query.sellerEmail;
+      filter.sellerEmail = String(req.query.sellerEmail).trim().toLowerCase();
     }
 
     if (req.query.q) {
-      filter.title = { $regex: req.query.q, $options: "i" };
+      filter.title = { $regex: String(req.query.q).trim(), $options: "i" };
     }
 
     const listings = await findAllListings(filter);
@@ -53,7 +79,8 @@ export async function getListingById(req, res) {
 
 export async function createNewListing(req, res) {
   try {
-    const { title, price, category, description, image, condition } = req.body;
+    const { title, price, category, description, image, condition, location, images } =
+      req.body;
 
     if (!title || price === undefined || !category) {
       return res.status(400).json({
@@ -61,16 +88,43 @@ export async function createNewListing(req, res) {
       });
     }
 
+    const numericPrice = Number(price);
+    if (Number.isNaN(numericPrice) || numericPrice < 0) {
+      return res.status(400).json({
+        message: "price must be a valid non-negative number",
+      });
+    }
+
+    const normalizedEmail = req.user?.email
+      ? String(req.user.email).trim().toLowerCase()
+      : null;
+
+    const normalizedImages = Array.isArray(images)
+      ? images.map((src) => String(src).trim()).filter(Boolean)
+      : image
+        ? [String(image).trim()]
+        : [];
+
+    const sellerId = req.user?.sub || req.user?.id || req.user?._id || null;
+
     const listing = await createListing({
       title: String(title).trim(),
-      price: Number(price),
-      category: String(category).trim(),
+      price: numericPrice,
+      category: String(category).trim().toLowerCase(),
       description: description ? String(description).trim() : "",
-      image: image ? String(image).trim() : "",
-      condition: condition ? String(condition).trim() : "used",
-      sellerId: req.user?.sub || req.user?.id || null,
-      sellerEmail: req.user?.email || null,
-      status: "active",
+      image: normalizedImages[0] || "",
+      images: normalizedImages,
+      condition: condition ? String(condition).trim().toLowerCase() : "used",
+      location: location ? String(location).trim() : "Bangladesh",
+      sellerId,
+      userId: sellerId,
+      sellerEmail: normalizedEmail,
+      sellerName: req.user?.name || "Seller",
+      status: "pending",
+      isApproved: false,
+      isFeatured: false,
+      isSold: false,
+      views: 0,
     });
 
     res.status(201).json({ listing });
@@ -88,8 +142,14 @@ export async function updateListing(req, res) {
       return res.status(404).json({ message: "Listing not found" });
     }
 
-    const isOwner =
-      existing.sellerEmail && existing.sellerEmail === req.user?.email;
+    const userEmail = req.user?.email
+      ? String(req.user.email).trim().toLowerCase()
+      : "";
+    const existingEmail = existing.sellerEmail
+      ? String(existing.sellerEmail).trim().toLowerCase()
+      : "";
+
+    const isOwner = Boolean(existingEmail && existingEmail === userEmail);
     const isAdmin = req.user?.role === "admin";
 
     if (!isOwner && !isAdmin) {
@@ -105,14 +165,56 @@ export async function updateListing(req, res) {
       "description",
       "image",
       "condition",
-      "status",
+      "location",
     ];
     const updates = {};
 
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
-        updates[field] =
-          field === "price" ? Number(req.body[field]) : req.body[field];
+        if (field === "price") {
+          const numericPrice = Number(req.body[field]);
+          if (Number.isNaN(numericPrice) || numericPrice < 0) {
+            return res.status(400).json({
+              message: "price must be a valid non-negative number",
+            });
+          }
+          updates.price = numericPrice;
+        } else if (field === "category" || field === "condition") {
+          updates[field] = String(req.body[field]).trim().toLowerCase();
+        } else {
+          updates[field] = String(req.body[field]).trim();
+        }
+      }
+    }
+
+    if (req.body.images !== undefined) {
+      const normalizedImages = Array.isArray(req.body.images)
+        ? req.body.images.map((src) => String(src).trim()).filter(Boolean)
+        : [];
+      updates.images = normalizedImages;
+      if (req.body.image === undefined) {
+        updates.image = normalizedImages[0] || "";
+      }
+    }
+
+    if (req.body.status !== undefined) {
+      const nextStatus = String(req.body.status).trim().toLowerCase();
+      if (!ALLOWED_STATUSES.includes(nextStatus)) {
+        return res.status(400).json({ message: "Invalid listing status" });
+      }
+      if (!isAdmin) {
+        return res.status(403).json({
+          message: "Only admin can change listing status",
+        });
+      }
+      updates.status = nextStatus === "approved" ? "active" : nextStatus;
+      if (nextStatus === "sold") {
+        updates.isSold = true;
+        updates.soldAt = existing.soldAt || new Date();
+      } else if (nextStatus === "approved" || nextStatus === "active") {
+        updates.isApproved = true;
+        updates.isSold = false;
+        updates.approvedAt = existing.approvedAt || new Date();
       }
     }
 
@@ -132,8 +234,14 @@ export async function removeListing(req, res) {
       return res.status(404).json({ message: "Listing not found" });
     }
 
-    const isOwner =
-      existing.sellerEmail && existing.sellerEmail === req.user?.email;
+    const userEmail = req.user?.email
+      ? String(req.user.email).trim().toLowerCase()
+      : "";
+    const existingEmail = existing.sellerEmail
+      ? String(existing.sellerEmail).trim().toLowerCase()
+      : "";
+
+    const isOwner = Boolean(existingEmail && existingEmail === userEmail);
     const isAdmin = req.user?.role === "admin";
 
     if (!isOwner && !isAdmin) {

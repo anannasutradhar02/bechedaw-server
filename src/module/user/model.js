@@ -3,7 +3,8 @@ import { ObjectId } from "mongodb";
 const COLLECTION_NAME = "users";
 
 export async function upsertUser(db, userData) {
-  const filter = { email: userData.email };
+  const normalizedEmail = String(userData.email || "").trim().toLowerCase();
+  const filter = { email: normalizedEmail };
   const update = {
     $set: {
       name: userData.name || "",
@@ -11,8 +12,10 @@ export async function upsertUser(db, userData) {
       updatedAt: new Date(),
     },
     $setOnInsert: {
-      email: userData.email,
+      email: normalizedEmail,
       role: userData.role || "buyer",
+      sellerStatus: userData.sellerStatus || "none",
+      isBanned: false,
       createdAt: new Date(),
     },
   };
@@ -23,7 +26,8 @@ export async function upsertUser(db, userData) {
 }
 
 export async function getUserByEmail(db, email) {
-  return db.collection(COLLECTION_NAME).findOne({ email });
+  const normalizedEmail = String(email || "").trim().toLowerCase();
+  return db.collection(COLLECTION_NAME).findOne({ email: normalizedEmail });
 }
 
 export async function getUserById(db, id) {
