@@ -69,7 +69,12 @@ export async function restoreListingAvailability(db, listingId) {
   const listingStr = String(listingId);
 
   const activePaidOrder = await db.collection("orders").findOne({
-    listingId: { $in: [listingStr, ObjectId.isValid(listingStr) ? new ObjectId(listingStr) : listingStr] },
+    listingId: {
+      $in: [
+        listingStr,
+        ObjectId.isValid(listingStr) ? new ObjectId(listingStr) : listingStr,
+      ],
+    },
     paymentStatus: "paid",
     status: { $nin: ["cancelled", "refunded"] },
   });
@@ -107,7 +112,10 @@ export async function handleCreateOrder(req, res) {
     }
 
     const listingStatus = String(listing.status || "approved").toLowerCase();
-    if (listing.isSold === true || ["sold", "rejected", "pending"].includes(listingStatus)) {
+    if (
+      listing.isSold === true ||
+      ["sold", "rejected", "pending"].includes(listingStatus)
+    ) {
       return res
         .status(409)
         .json({ message: "This listing is not available for purchase" });
@@ -337,7 +345,9 @@ export async function handleDeliverOrder(req, res) {
       return res.status(200).json({ message: "Order is already delivered", order });
     }
     if (currentStatus === "cancelled" || currentStatus === "refunded") {
-      return res.status(400).json({ message: "Cancelled or refunded orders cannot be delivered" });
+      return res.status(400).json({
+        message: "Cancelled or refunded orders cannot be delivered",
+      });
     }
     if (!["confirmed", "shipped"].includes(currentStatus)) {
       return res.status(400).json({
@@ -359,7 +369,9 @@ export async function handleDeliverOrder(req, res) {
     }
 
     const updatedOrder = await ordersCol.findOne({ _id: new ObjectId(id) });
-    return res.status(200).json({ message: "Order marked as delivered", order: updatedOrder });
+    return res
+      .status(200)
+      .json({ message: "Order marked as delivered", order: updatedOrder });
   } catch (error) {
     return res
       .status(500)
@@ -397,13 +409,36 @@ export async function handleUpdateOrderStatus(req, res) {
     const userEmail = String(req.user?.email || "").trim().toLowerCase();
     const isAdmin = req.user?.role === "admin";
     const isBuyer = isSameUser(existing.buyerId, existing.buyerEmail, userId, userEmail);
-    const isSeller = isSameUser(existing.sellerId, existing.sellerEmail, userId, userEmail);
+    const isSeller = isSameUser(
+      existing.sellerId,
+      existing.sellerEmail,
+      userId,
+      userEmail
+    );
+
+    if (!isAdmin && !isBuyer && !isSeller) {
+      return res.status(403).json({ message: "Not authorized to update this order" });
+    }
 
     const currentStatus = String(existing.status || "").toLowerCase();
     if (["cancelled", "refunded"].includes(currentStatus) && !isAdmin) {
-      return res.status(400).json({ message: "Cannot transition a cancelled or refunded order" });
+      return res.status(400).json({
+        message: "Cannot transition a cancelled or refunded order",
+      });
     }
 
+    if (status === "pending" && !isAdmin) {
+      return res.status(403).json({ message: "Only admin can reset order to pending" });
+    }
+    if (status === "confirmed" && !isSeller && !isAdmin) {
+      return res.status(403).json({ message: "Only seller or admin can confirm an order" });
+    }
+    if (status === "refunded" && !isAdmin) {
+      return res.status(403).json({ message: "Only admin can mark order as refunded" });
+    }
+    if (status === "cancelled" && !isBuyer && !isSeller && !isAdmin) {
+      return res.status(403).json({ message: "Not authorized to cancel this order" });
+    }
     if (status === "completed" && !isBuyer && !isAdmin) {
       return res
         .status(403)
@@ -435,7 +470,10 @@ export async function handleUpdateOrderStatus(req, res) {
 
     await db.collection("orders").updateOne(query, { $set: extraSet });
 
-    if (existing.listingId && String(existing.paymentStatus || "").toLowerCase() === "paid") {
+    if (
+      existing.listingId &&
+      String(existing.paymentStatus || "").toLowerCase() === "paid"
+    ) {
       await markListingAsSold(db, existing.listingId, {
         buyerId: existing.buyerId,
         buyerEmail: existing.buyerEmail,
