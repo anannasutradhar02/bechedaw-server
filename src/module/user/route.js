@@ -82,7 +82,7 @@ function signCustomToken(user) {
 
   const payload = {
     sub: String(user._id),
-    email: String(user.email || "").toLowerCase(),
+    email: String(user.email || "").trim().toLowerCase(),
     name: user.name || "",
     role: user.role || "user",
     exp: Date.now() + TOKEN_TTL_MS,
@@ -173,11 +173,24 @@ router.get("/google", (req, res) => {
 
 router.get("/google/callback", async (req, res) => {
   const clientUrl = getClientUrl();
-  const { code, error } = req.query;
+  const { code, error, state } = req.query;
+  const cookies = readCookies(req);
+  const clearOpts = getClearCookieOptions();
 
   if (error || !code) {
+    res.clearCookie("bechedaw_oauth_state", clearOpts);
+    res.clearCookie("bechedaw_oauth_intent", clearOpts);
     return res.redirect(
       `${clientUrl}/login?error=${encodeURIComponent(String(error || "Google sign-in cancelled"))}`
+    );
+  }
+
+  const expectedState = cookies.bechedaw_oauth_state;
+  if (!expectedState || String(state || "") !== expectedState) {
+    res.clearCookie("bechedaw_oauth_state", clearOpts);
+    res.clearCookie("bechedaw_oauth_intent", clearOpts);
+    return res.redirect(
+      `${clientUrl}/login?error=${encodeURIComponent("Invalid OAuth state. Please try signing in again.")}`
     );
   }
 
@@ -225,7 +238,6 @@ router.get("/google/callback", async (req, res) => {
     const db = req.app.locals.db || req.db;
     const usersCol = db.collection("users");
     const normalizedEmail = String(profile.email).toLowerCase().trim();
-    const cookies = readCookies(req);
     const wantsSeller = cookies.bechedaw_oauth_intent === "seller";
 
     let user = await usersCol.findOne({ email: normalizedEmail });
@@ -270,7 +282,6 @@ router.get("/google/callback", async (req, res) => {
       user = { ...user, ...updateFields };
     }
 
-    const clearOpts = getClearCookieOptions();
     res.clearCookie("bechedaw_oauth_intent", clearOpts);
     res.clearCookie("bechedaw_oauth_state", clearOpts);
 
