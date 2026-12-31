@@ -20,9 +20,22 @@ function parseCookies(cookieHeader = "") {
     }, {});
 }
 
+function getJwtSecrets() {
+  const candidates = [
+    process.env.JWT_SECRET,
+    process.env.AUTH_SECRET,
+    process.env.BETTER_AUTH_SECRET,
+    "bechedaw-dev-secret",
+  ].filter(Boolean);
+  return [...new Set(candidates)];
+}
+
 function verifyCustomToken(token) {
   if (!token || !token.includes(".")) return null;
-  const [payloadB64, signatureB64] = token.split(".");
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+
+  const [payloadB64, signatureB64] = parts;
   if (!payloadB64 || !signatureB64) return null;
 
   const secret =
@@ -49,6 +62,52 @@ function verifyCustomToken(token) {
   return payload;
 }
 
+function verifyStandardJwt(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!headerB64 || !payloadB64 || !signatureB64) return null;
+
+  const data = `${headerB64}.${payloadB64}`;
+  const sigBuf = Buffer.from(signatureB64, "base64url");
+
+  const isValidSig = getJwtSecrets().some((secret) => {
+    const expectedSig = crypto
+      .createHmac("sha256", secret)
+      .update(data)
+      .digest();
+    return (
+      expectedSig.length === sigBuf.length &&
+      crypto.timingSafeEqual(expectedSig, sigBuf)
+    );
+  });
+
+  if (!isValidSig) return null;
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+    if (header?.alg && String(header.alg).toUpperCase() !== "HS256") {
+      return null;
+    }
+
+    const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    if (payload?.exp !== undefined) {
+      const expNum = Number(payload.exp);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const expMs = expNum > 1e12 ? expNum : expNum * 1000;
+      if (Number.isNaN(expNum) || Date.now() >= expMs || nowSec >= expMs / 1000) {
+        return null;
+      }
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyBetterAuth(req, res, next) {
   try {
     const authHeader = req.headers.authorization || "";
@@ -62,7 +121,7 @@ export async function verifyBetterAuth(req, res, next) {
       return res.status(401).json({ error: "Missing Bearer token" });
     }
 
-    let payload = verifyCustomToken(token);
+    let payload = verifyStandardJwt(token) || verifyCustomToken(token);
 
     if (!payload) {
       const JWKS = createRemoteJWKSet(new URL(`${AUTH_BASE_URL}/api/auth/jwks`));
@@ -78,7 +137,7 @@ export async function verifyBetterAuth(req, res, next) {
     let sellerStatus = "none";
     let isBanned = false;
     let name = payload.name || "";
-    let userId = payload.sub || "";
+    let userId = payload.sub || payload.id || "";
 
     if (db && payload.email) {
       const dbUser = await db
@@ -107,6 +166,7 @@ export async function verifyBetterAuth(req, res, next) {
       sellerStatus,
       isBanned,
     };
+    req.auth = { ...(req.auth || {}), userId };
 
     return next();
   } catch {

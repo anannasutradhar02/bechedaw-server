@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { ObjectId } from "mongodb";
+import { signJwt } from "../../utils/jwt.js";
 import {
   getAllUsers,
   getUserByEmail,
@@ -46,23 +47,16 @@ function verifyPassword(password, storedHash) {
 }
 
 function createSessionToken(user) {
-  const secret =
-    process.env.AUTH_SECRET ||
-    process.env.BETTER_AUTH_SECRET ||
-    "bechedaw-dev-secret";
-  const payload = Buffer.from(
-    JSON.stringify({
+  return signJwt(
+    {
       sub: String(user._id),
+      id: String(user._id),
       email: user.email,
+      name: user.name || "",
       role: user.role || "user",
-      exp: Date.now() + AUTH_COOKIE_MAX_AGE,
-    })
-  ).toString("base64url");
-  const signature = crypto
-    .createHmac("sha256", secret)
-    .update(payload)
-    .digest("base64url");
-  return `${payload}.${signature}`;
+    },
+    Math.floor(AUTH_COOKIE_MAX_AGE / 1000)
+  );
 }
 
 function setAuthCookie(res, token) {
